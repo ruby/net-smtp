@@ -634,11 +634,20 @@ module Net
         end
       end
       if block_given?
+        error_on_entry = $!
         begin
           do_start helo, user, secret, authtype
           return yield(self)
         ensure
-          do_finish
+          if $!.equal?(error_on_entry)
+            do_finish
+          else
+            begin
+              do_finish
+            rescue SMTPError, IOError, SystemCallError, Net::ReadTimeout, Net::WriteTimeout,
+                   defined?(OpenSSL::SSL) ? OpenSSL::SSL::SSLError : IOError
+            end
+          end
         end
       else
         do_start helo, user, secret, authtype

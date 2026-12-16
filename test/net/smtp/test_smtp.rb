@@ -325,6 +325,110 @@ module Net
       end
     end
 
+    def test_start_with_block_keeps_server_error_when_server_disconnects
+      server = FakeServer.start
+      def server.mail(_)
+        @sock.puts "421 4.3.2 Service shutting down\r\n"
+        @sock.close
+      end
+      smtp = Net::SMTP.new('localhost', server.port)
+      sock = nil
+      smtp.define_singleton_method(:tcp_socket) { |*args| sock = super(*args) }
+      err = assert_raise(Net::SMTPServerBusy) do
+        smtp.start { smtp.send_message('message', 'sender@example.com', 'rcpt@example.com') }
+      end
+      assert_equal "421 4.3.2 Service shutting down\n", err.message
+      assert_equal "421", err.response.status
+      assert_equal false, smtp.started?
+      assert sock.closed?
+    end
+
+    def test_start_with_block_keeps_data_error_when_server_disconnects
+      server = FakeServer.start
+      def server.data
+        @sock.puts "354 End data with <CR><LF>.<CR><LF>\r\n"
+        while (l = @sock.gets)
+          break if l.chomp == '.'
+        end
+        @sock.puts "554 5.7.1 Message rejected\r\n"
+        @sock.close
+      end
+      err = assert_raise(Net::SMTPFatalError) do
+        Net::SMTP.start('localhost', server.port) do |smtp|
+          smtp.send_message('message', 'sender@example.com', 'rcpt@example.com')
+        end
+      end
+      assert_equal "554 5.7.1 Message rejected\n", err.message
+    end
+
+    def test_start_with_block_sends_one_quit_after_server_error
+      server = FakeServer.start
+      def server.rcpt(_)
+        @sock.puts "550 5.1.1 No such user\r\n"
+      end
+      smtp = Net::SMTP.new('localhost', server.port)
+      quits = 0
+      smtp.define_singleton_method(:quit) { quits += 1; super() }
+      err = assert_raise(Net::SMTPFatalError) do
+        smtp.start { smtp.send_message('message', 'sender@example.com', 'rcpt@example.com') }
+      end
+      assert_equal "550 5.1.1 No such user\n", err.message
+      assert_equal 1, quits
+    end
+
+    def test_start_with_block_raises_unexpected_error_from_quit
+      server = FakeServer.start
+      def server.rcpt(_)
+        @sock.puts "550 5.1.1 No such user\r\n"
+      end
+      quit_error = Class.new(StandardError)
+      smtp = Net::SMTP.new('localhost', server.port)
+      smtp.define_singleton_method(:quit) { raise quit_error }
+      err = assert_raise(quit_error) do
+        smtp.start { smtp.send_message('message', 'sender@example.com', 'rcpt@example.com') }
+      end
+      assert_kind_of Net::SMTPFatalError, err.cause
+      assert_equal false, smtp.started?
+    end
+
+    def test_start_with_block_raises_quit_error_after_successful_block
+      server = FakeServer.start
+      def server.quit
+        @sock.shutdown(:WR)
+      end
+      assert_raise(EOFError) do
+        Net::SMTP.start('localhost', server.port) {}
+      end
+    end
+
+    def test_start_with_block_raises_quit_error_inside_caller_rescue
+      server = FakeServer.start
+      def server.quit
+        @sock.shutdown(:WR)
+      end
+      begin
+        raise 'error handled by the caller'
+      rescue
+        assert_raise(EOFError) do
+          Net::SMTP.start('localhost', server.port) {}
+        end
+      end
+    end
+
+    def test_start_with_block_keeps_errors_that_override_exception
+      error_class = Class.new(IOError) { attr_reader :exception }
+
+      server = FakeServer.start
+      assert_raise(error_class) do
+        Net::SMTP.start('localhost', server.port) { raise error_class }
+      end
+
+      server = FakeServer.start
+      smtp = Net::SMTP.new('localhost', server.port)
+      smtp.define_singleton_method(:quit) { raise error_class }
+      assert_raise(error_class) { smtp.start {} }
+    end
+
     def test_with_tls
       omit "openssl library not loaded" unless defined?(OpenSSL::VERSION)
 
@@ -672,6 +776,7 @@ module Net
     def stop
       @server_thread&.kill
       @server_thread&.join
+      @sock&.close
       @servers&.each(&:close)
     end
 
@@ -791,7 +896,7 @@ module Net
     end
 
     def loop
-      while (comm = @sock.gets)
+      while !@sock.closed? && (comm = @sock.gets)
         @commands.push comm.encode('utf-8', 'utf-8')
         case comm.chomp
         when /\AEHLO /
