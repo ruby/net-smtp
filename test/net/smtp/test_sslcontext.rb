@@ -1,5 +1,6 @@
 require 'net/smtp'
 require 'test/unit'
+require 'timeout'
 
 unless defined?(OpenSSL::VERSION)
   warn "#{__FILE__}: openssl library not loaded; skipping"
@@ -32,7 +33,8 @@ module Net
     end
 
     def teardown
-      @server_thread&.exit&.join
+      @server_thread&.exit&.join(5)
+    ensure
       @server_socket&.close
       @client_socket&.close
     end
@@ -43,22 +45,30 @@ module Net
       SMTP.default_ssl_context(cert_store: store)
     end
 
-    private def wrap_ssl_socket(sock)
+    private def default_server_context
       ctx = OpenSSL::SSL::SSLContext.new
       ctx.add_certificate(
         OpenSSL::X509::Certificate.new(File.read(SERVER_CERT)),
         OpenSSL::PKey.read(File.read(SERVER_KEY)),
         [OpenSSL::X509::Certificate.new(File.read(CA_FILE))])
-      sock = OpenSSL::SSL::SSLSocket.new(sock, ctx)
+      ctx
+    end
+
+    private def wrap_ssl_socket(sock, context)
+      sock = OpenSSL::SSL::SSLSocket.new(sock, context || default_server_context)
       sock.sync_close = true
       sock.accept
     rescue OpenSSL::SSL::SSLError, SystemCallError
       # The client must be raising SSLError, too
     end
 
-    def start_smtpd_starttls
-      @server_socket, @client_socket = Object.const_defined?(:UNIXSocket) ?
+    private def socket_pair
+      Object.const_defined?(:UNIXSocket) ?
         UNIXSocket.pair : Socket.pair(:INET, :STREAM, 0)
+    end
+
+    def start_smtpd_starttls(context = nil)
+      @server_socket, @client_socket = socket_pair
       @server_thread = Thread.new(@server_socket) do |s|
         s.puts "220 fakeserver\r\n"
         while cmd = s.gets&.chomp
@@ -71,7 +81,7 @@ module Net
             s.puts "250 OK\r\n"
           when /\ASTARTTLS/
             s.puts "220 2.0.0 Ready to start TLS\r\n"
-            s = wrap_ssl_socket(s) or break
+            s = wrap_ssl_socket(s, context) or break
           else
             raise "unsupported command: #{cmd}"
           end
@@ -80,11 +90,10 @@ module Net
       @client_socket
     end
 
-    def start_smtpd_smtps
-      @server_socket, @client_socket = Object.const_defined?(:UNIXSocket) ?
-        UNIXSocket.pair : Socket.pair(:INET, :STREAM, 0)
+    def start_smtpd_smtps(context = nil)
+      @server_socket, @client_socket = socket_pair
       @server_thread = Thread.new(@server_socket) do |s|
-        s = wrap_ssl_socket(s) or break
+        s = wrap_ssl_socket(s, context) or next
         s.puts "220 fakeserver\r\n"
         while cmd = s.gets&.chomp
           case cmd
@@ -99,6 +108,101 @@ module Net
         end
       end
       @client_socket
+    end
+
+    private def pqc_certificate(name, key, ca_key, ca = nil)
+      cert = OpenSSL::X509::Certificate.new
+      cert.version = 2
+      cert.serial = ca ? 2 : 1
+      cert.subject = OpenSSL::X509::Name.parse("/CN=#{name}")
+      cert.issuer = ca ? ca.subject : cert.subject
+      cert.public_key = key
+      cert.not_before = Time.now - 60
+      cert.not_after = Time.now + 3600
+      ef = OpenSSL::X509::ExtensionFactory.new(ca || cert, cert)
+      if ca
+        cert.add_extension(ef.create_extension("subjectAltName", "DNS:localhost"))
+      else
+        cert.add_extension(ef.create_extension("basicConstraints", "CA:TRUE", true))
+        cert.add_extension(ef.create_extension("keyUsage", "keyCertSign,cRLSign", true))
+      end
+      cert.sign(ca_key, nil)
+      cert
+    end
+
+    private def pqc_contexts
+      server = OpenSSL::SSL::SSLContext.new
+      unless OpenSSL::SSL::SSLSocket.method_defined?(:group) &&
+             OpenSSL::SSL::SSLSocket.method_defined?(:peer_sigalg) &&
+             server.respond_to?(:groups=) && server.respond_to?(:sigalgs=)
+        omit "OpenSSL does not support TLS group and signature algorithm APIs"
+      end
+      begin
+        server.groups = "X25519MLKEM768"
+        server.sigalgs = "mldsa65"
+        ca_key = OpenSSL::PKey.generate_key("ML-DSA-65")
+      rescue OpenSSL::SSL::SSLError, OpenSSL::PKey::PKeyError => e
+        omit "X25519MLKEM768 or ML-DSA-65 unavailable: #{e.message}"
+      end
+      ca = pqc_certificate("SMTP Test CA", ca_key, ca_key)
+      server.key = OpenSSL::PKey.generate_key("ML-DSA-65")
+      server.cert = pqc_certificate("localhost", server.key, ca_key, ca)
+      store = OpenSSL::X509::Store.new
+      store.add_cert(ca)
+      check_pqc_support(server, store)
+      [server, SMTP.default_ssl_context(cert_store: store)]
+    end
+
+    # System crypto policy may exclude these algorithms from the client defaults.
+    # Check OpenSSL separately so SMTP failures cannot turn into omissions.
+    private def check_pqc_support(context, store)
+      client_context = OpenSSL::SSL::SSLContext.new
+      client_context.set_params(cert_store: store)
+      left, right = socket_pair
+      server = OpenSSL::SSL::SSLSocket.new(left, context)
+      client = OpenSSL::SSL::SSLSocket.new(right, client_context)
+      client.hostname = "localhost"
+      Timeout.timeout(5) do
+        connected = accepted = false
+        until connected && accepted
+          connected ||= client.connect_nonblock(exception: false) == client
+          accepted ||= server.accept_nonblock(exception: false) == server
+        end
+      rescue OpenSSL::SSL::SSLError => e
+        raise unless /no (?:suitable|shared) (?:key share|signature algorithm|cipher)/i.match?(e.message)
+        omit "OpenSSL cannot negotiate ML-KEM and ML-DSA: #{e.message}"
+      end
+    ensure
+      left&.close
+      right&.close
+    end
+
+    private def assert_pqc_connection(smtp)
+      smtp.open_timeout = smtp.read_timeout = 5
+      smtp.start
+      assert_equal(true, smtp.rset.success?)
+      ssl = smtp.__ssl_socket
+      assert_equal(OpenSSL::SSL::VERIFY_PEER, smtp.__ssl_context.verify_mode)
+      assert_equal(true, smtp.__ssl_context.verify_hostname)
+      assert_equal("localhost", ssl.hostname)
+      assert_equal(OpenSSL::X509::V_OK, ssl.verify_result)
+      assert_equal("TLSv1.3", ssl.ssl_version)
+      assert_equal("X25519MLKEM768", ssl.group)
+      assert_equal("mldsa65", ssl.peer_sigalg)
+    end
+
+    def test_pqc_smtps
+      server, client = pqc_contexts
+      smtp = MySMTP.new(start_smtpd_smtps(server))
+      smtp.enable_tls(client)
+      assert_pqc_connection(smtp)
+    end
+
+    def test_pqc_starttls
+      server, client = pqc_contexts
+      smtp = MySMTP.new(start_smtpd_starttls(server))
+      smtp.enable_starttls(client)
+      assert_pqc_connection(smtp)
     end
 
     def test_default
